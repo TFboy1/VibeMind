@@ -339,7 +339,7 @@ test('格式2只读历史，迁移保持身份及暂停，失败回滚并拒绝�
   f.write('record-user', { profile: '升级前档案' }); f.write('pause');
   const original = execute('status', f.options());
   const db = new DatabaseSync(path.join(f.home, 'memory.sqlite'));
-  db.exec('DROP TABLE growth_sessions; DROP TABLE growth_opportunities; DROP TABLE learning_preferences; PRAGMA user_version=2;'); db.close();
+  db.exec('DROP TABLE processed_messages; DROP TABLE session_cursors; DROP TABLE exploration_evidence; DROP TABLE learning_chats; DROP TABLE exploration; DROP TABLE growth_sessions; DROP TABLE growth_opportunities; DROP TABLE learning_preferences; PRAGMA user_version=2;'); db.close();
   assert.equal(execute('status', f.options()).storeId, original.storeId);
   assert.equal(execute('status', f.options()).migrationRequired, true);
   assert.equal(execute('user', { home: f.home }).userProfile, '升级前档案');
@@ -348,7 +348,7 @@ test('格式2只读历史，迁移保持身份及暂停，失败回滚并拒绝�
   try { await assert.rejects(execute('migrate', { home: f.home }), { code: 'BACKUP_FAILED' }); } finally { fs.linkSync = createBackup; }
   assert.equal(execute('status', f.options()).databaseSchemaVersion, 2);
   const migrated = await execute('migrate', { home: f.home });
-  assert.equal(migrated.databaseSchemaVersion, 3); assert.equal(migrated.storeId, original.storeId);
+  assert.equal(migrated.databaseSchemaVersion, 4); assert.equal(migrated.storeId, original.storeId);
   const current = execute('status', f.options()); assert.equal(current.mode, 'paused'); assert.equal(current.revision, original.revision);
   assert.equal(execute('user', { home: f.home }).userRevision, original.userRevision);
   const backup = new DatabaseSync(migrated.backupFile, { readOnly: true });

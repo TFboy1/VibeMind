@@ -51,7 +51,7 @@ test('真实 stdio：发现工具、只读不初始化、错误可识别、正�
   const list = await client.listTools();
   assert.equal(list.tools.length, 23);
   assert.match(client.getInstructions(), /alreadyExplained=true/);
-  assert.match(client.getInstructions(), /缺少 applied 证据不能作为重讲理由/);
+  assert.match(client.getInstructions(), /新会话首条用户消息显式调用/);
   assert.equal((await call(client, 'status', { projectPath: f.a })).initialized, false);
   await call(client, 'user'); await call(client, 'projects');
   assert.equal(fs.existsSync(f.home), false);

@@ -8,15 +8,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createRoadmapReader, validateDiscovery, validateMirrors, validatePreferences, scanProject, searchTopics, parseCatalogId, buildRecommendation, invitationPolicy, DEFAULT_MIRRORS } from './discovery.mjs';
 import { GROWTH_SCHEMA, preferencesOf, sessionOf, growthSnapshot, growthHead, validateGrowth, applyGrowth, listOpportunities } from './growth.mjs';
+import { EXPLORATION_SCHEMA, EXPLORATION_INPUTS, EXPLORATION_WRITES, validateExploration, explorationCommand } from './exploration.mjs';
 
-export const VERSION = '0.5.0';
-export const DATABASE_VERSION = 3;
-export const CAPABILITIES = ['store_binding', 'operation_receipts', 'versioned_mode', 'sharing_policy', 'history_paging', 'recoverable_init', 'graph_cas', 'explicit_correction', 'project_purge', 'store_generation', 'roadmap_discovery', 'growth_feedback', 'invitation_budget'];
+export const VERSION = '0.6.0';
+export const DATABASE_VERSION = 4;
+export const CAPABILITIES = ['store_binding', 'operation_receipts', 'versioned_mode', 'sharing_policy', 'history_paging', 'recoverable_init', 'graph_cas', 'explicit_correction', 'project_purge', 'store_generation', 'roadmap_discovery', 'growth_feedback', 'invitation_budget', 'session_learning'];
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
 export const runtimeSupported = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 20);
 const { DatabaseSync, backup: sqliteBackup } = runtimeSupported ? await import('node:sqlite') : {};
 const { isUtf8 } = buffer;
-const COMMANDS = new Set(['init', 'status', 'context', 'record', 'pause', 'resume', 'user', 'record-user', 'projects', 'knowledge', 'history', 'get', 'operation', 'doctor', 'configure', 'migrate', 'recover-lock', 'correct', 'purge', 'backup', 'discover', 'opportunities', 'extensions']);
+const COMMANDS = new Set(['learn', 'sync-status', ...EXPLORATION_INPUTS, 'init', 'status', 'context', 'record', 'pause', 'resume', 'user', 'record-user', 'projects', 'knowledge', 'history', 'get', 'operation', 'doctor', 'configure', 'migrate', 'recover-lock', 'correct', 'purge', 'backup', 'discover', 'opportunities', 'extensions']);
 const PROJECT_READS = ['status', 'context', 'get', 'operation', 'opportunities'];
 const MUTATIONS = ['record', 'pause', 'resume', 'record-user', 'correct', 'purge'];
 const WRITE_KEYS = ['expectedRevision', 'expectedStoreId', 'expectedProjectId', 'operationId', 'source'];
@@ -328,6 +329,7 @@ CREATE INDEX evidence_concept ON evidence(concept_id, kind);
 CREATE TABLE snapshots (scope TEXT NOT NULL, revision INTEGER NOT NULL, content TEXT NOT NULL CHECK(json_valid(content)), PRIMARY KEY(scope, revision)) STRICT;
 ${STORE_SCHEMA}
 ${GROWTH_SCHEMA}
+${EXPLORATION_SCHEMA}
 PRAGMA application_id = ${APPLICATION_ID};
 PRAGMA user_version = ${DATABASE_VERSION};
 `;
@@ -423,11 +425,11 @@ function openStore(options, write, allowLegacy = false) {
       db.exec('COMMIT;');
       db.close();
       return { ...location, db: null, databaseSchemaVersion: null, storeId: null, graphRevision: 0, migrationRequired: false };
-    } else if (![1, 2, DATABASE_VERSION].includes(version) || application !== APPLICATION_ID) {
+    } else if (![1, 2, 3, DATABASE_VERSION].includes(version) || application !== APPLICATION_ID) {
       fail('UNSUPPORTED_DATABASE', '数据库格式损坏或版本不支持；保留数据库并使用兼容版本，不会重置。');
     }
     const actualVersion = empty ? DATABASE_VERSION : version;
-    if (actualVersion < DATABASE_VERSION && write && !allowLegacy) fail('MIGRATION_REQUIRED', '记忆库需要升级到格式 3；先运行 migrate，它会在线备份并拒绝旧客户端继续写入。');
+    if (actualVersion < DATABASE_VERSION && write && !allowLegacy) fail('MIGRATION_REQUIRED', `记忆库需要升级到格式 ${DATABASE_VERSION}；先运行 migrate，它会在线备份并拒绝旧客户端继续写入。`);
     if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') fail('UNSUPPORTED_DATABASE', '数据库必须使用默认 DELETE 回滚日志；请离线检查数据库，不自动切换日志模式。');
     const metadata = actualVersion >= 2 ? db.prepare('SELECT * FROM metadata WHERE id = 1').get() : null;
     if (actualVersion >= 2) {
@@ -809,6 +811,8 @@ function validateOptions(command, options) {
   if (['init', ...PROJECT_READS, ...MUTATIONS, 'recover-lock', 'doctor', 'knowledge', 'history', 'discover', 'extensions'].includes(command)) allowed.push('cwd');
   if (['status', 'context', 'get', 'doctor', 'knowledge', 'history', 'discover', 'opportunities', 'extensions'].includes(command)) allowed.push('projectId');
   if (['context', 'knowledge', 'history'].includes(command)) allowed.push('topic', 'conceptId');
+  if (command === 'learn') allowed.push('topic');
+  if (command === 'sync-status') allowed.push('id');
   if (['knowledge', 'history', 'opportunities'].includes(command)) allowed.push('limit');
   if (command === 'opportunities') allowed.push('cursor', 'status', 'roadmap');
   if (command === 'knowledge') allowed.push('depth');
@@ -1019,14 +1023,15 @@ async function migrateStore(options) {
         INSERT OR IGNORE INTO withdrawn_evidence SELECT substr(s.scope, 9), json_extract(e.value, '$.id')
           FROM snapshots s, json_each(s.content, '$.evidence') e JOIN projects p ON p.id = substr(s.scope, 9)
           WHERE s.scope LIKE 'project:%' AND NOT EXISTS(SELECT 1 FROM evidence current WHERE current.project_id = p.id AND current.id = json_extract(e.value, '$.id'));
-        PRAGMA user_version = ${DATABASE_VERSION};`);
+        `);
       const lastSequence = store.db.prepare('SELECT coalesce(max(sequence), 0) AS value FROM evidence').get().value;
       const storeId = randomUUID();
       store.db.prepare('INSERT INTO metadata VALUES (1, ?, 0, ?, ?)').run(storeId, lastSequence, process.platform);
       for (const row of store.db.prepare('SELECT id,path FROM projects WHERE path_key IS NOT NULL').all()) store.db.prepare('UPDATE projects SET path_key=? WHERE id=?').run(pathKey(row.path), row.id);
       store.storeId = storeId;
     }
-    store.db.exec(GROWTH_SCHEMA + "\nPRAGMA user_version = 3;");
+    if (store.databaseSchemaVersion < 3) store.db.exec(GROWTH_SCHEMA);
+    store.db.exec(`${EXPLORATION_SCHEMA}\nPRAGMA user_version = ${DATABASE_VERSION};`);
     store.databaseSchemaVersion = DATABASE_VERSION; store.writerPlatform = process.platform; store.migrationRequired = false;
     const result = { ...storeLocation(store), migrated: true, backupFile: output };
     checkResponse(result);
@@ -1235,6 +1240,17 @@ async function discoverCommand(command, options, input) {
 export function execute(command, options = {}, input) {
   if (!runtimeSupported) fail('NODE_VERSION', 'VibeMind 需要 Node.js 22.20.0 或更新版本。');
   validateOptions(command, options);
+  if (['learn', 'sync-status', ...EXPLORATION_INPUTS].includes(command)) {
+    if (EXPLORATION_INPUTS.includes(command)) {
+      validateExploration(command, input);
+      checkSize(input, LIMITS.patchBytes, '探索输入');
+    }
+    const run = () => withStore(options, EXPLORATION_WRITES.includes(command), (db, store) =>
+      explorationCommand(command, db, storeLocation(store), input, { ...options, legacyProfile: ['learn', 'learn-start'].includes(command) ? userContext(db).userProfile : '', fingerprint }));
+    if (command === 'learn-start' && withStore(options, false, (_db, store) => store.migrationRequired)) return migrateStore(options).then(run);
+    if (EXPLORATION_WRITES.includes(command) && command !== 'learn-start' && !safeEntry(storageLocation(options).databaseFile)) fail('LEARNING_NOT_STARTED', '请先在新会话中显式启动学习。');
+    return run();
+  }
   options = { ...options };
   for (const key of ['projectId', 'attachProjectId', 'rebindStoreId', 'expectedStoreId', 'operationId', 'lockToken']) if (options[key]) options[key] = options[key].toLowerCase();
   const write = MUTATIONS.includes(command);
@@ -1397,7 +1413,7 @@ export function execute(command, options = {}, input) {
   });
 }
 
-const HELP = `VibeMind ${VERSION} — 本机共享学习记忆\n\n用法：node vibemind.mjs <命令> [参数]\n\n  configure     --memory-home 绝对目录，保存宿主无关的用户配置；可 --roadmap-mirrors JSON\n  doctor        查看运行时、实际库路径/ID、版本、容量及可选 --cwd 项目诊断\n  migrate       在线备份后升级格式 1/2 到 3；旧客户端随后拒绝访问\n                --rotate-store-id --expected-store-id UUID，备份后轮换恢复的库身份\n  init          --cwd 绝对项目目录；--sharing private|summary|full（默认 summary）\n                --new-project 建立独立复制；--attach-project-id 恢复丢失身份\n                --rebind-store-id 明确接续已恢复的库，拒绝空建\n  status/context 查看状态/上下文；读取不初始化，context 默认 Markdown，可 --json\n  get           --cwd/--project-id，--kind card|decision|evidence|snapshot --id 精确ID\n  knowledge     --topic/--concept-id，--limit 1..100 --depth 1..2；可指定来源项目\n  history       --concept-id --limit 1..100 --cursor 分页标记，可 --kind explained|applied\n  user/projects 查看共享档案/项目列表，坏项目返回独立诊断\n  record        --cwd；UTF-8 stdin JSON 更新项目及 sharing\n  record-user   --cwd；UTF-8 stdin JSON 更新通用档案\n  pause/resume  --cwd；stdin JSON 或 --expected-revision/--expected-store-id/--expected-project-id/--operation-id\n  operation     --operation-id UUID，查询持久提交回执\n  correct       --cwd；stdin JSON 明确更正 originProjectId 的错误证据/别名\n  purge         --cwd；stdin JSON 删除确认项目及修订，不删除备份/宿主聊天\n  backup        --output 未存在的绝对文件路径，在线备份成功后原子发布\n  discover      --cwd/--project-id；UTF-8 stdin JSON，action=search/recommend 全域发现\n  opportunities --cwd/--project-id；--status --roadmap --limit --cursor 查询成长机会\n  extensions    查看完整路线目录、启用范围、镜像及访问诊断\n  recover-lock  --cwd --lock-token UUID，只清理确认进程已退出的初始化锁\n\n所有项目写入需要绝对 --cwd。业务写入 JSON 必须包含 expectedRevision、expectedStoreId、expectedProjectId、operationId。\n重试保留同一 operationId 和原输入；冲突整合后使用新 ID。别名纠错另带 expectedGraphRevision。\n记忆目录优先级：VIBEMIND_HOME > 共享用户配置 > ~/.vibemind；VIBEMIND_CONFIG 可选绝对配置文件。\nNode.js 22.20+；数据使用 UTF-8；单批512 KiB，MCP输入缓冲1 MiB，业务响应2 MiB。\n`;
+const HELP = `VibeMind ${VERSION} — 本机共享学习记忆\n\n用法：node vibemind.mjs <命令> [参数]\n\n  learn         查看用户级学习进度；可用 --topic 精确查证据\n  sync-status   查看授权来源与最后提交的会话位置\n  learn-start / learn-locate / learn-update / learn-collect / learn-commit  详见 references/records.md，使用 UTF-8 JSON stdin\n  configure     --memory-home 绝对目录，保存宿主无关的用户配置；可 --roadmap-mirrors JSON\n  doctor        查看运行时、实际库路径/ID、版本、容量及可选 --cwd 项目诊断\n  migrate       在线备份后升级旧库到格式 4；旧客户端随后拒绝访问\n                --rotate-store-id --expected-store-id UUID，备份后轮换恢复的库身份\n  init          --cwd 绝对项目目录；--sharing private|summary|full（默认 summary）\n                --new-project 建立独立复制；--attach-project-id 恢复丢失身份\n                --rebind-store-id 明确接续已恢复的库，拒绝空建\n  status/context 查看状态/上下文；读取不初始化，context 默认 Markdown，可 --json\n  get           --cwd/--project-id，--kind card|decision|evidence|snapshot --id 精确ID\n  knowledge     --topic/--concept-id，--limit 1..100 --depth 1..2；可指定来源项目\n  history       --concept-id --limit 1..100 --cursor 分页标记，可 --kind explained|applied\n  user/projects 查看共享档案/项目列表，坏项目返回独立诊断\n  record        --cwd；UTF-8 stdin JSON 更新项目及 sharing\n  record-user   --cwd；UTF-8 stdin JSON 更新通用档案\n  pause/resume  --cwd；stdin JSON 或 --expected-revision/--expected-store-id/--expected-project-id/--operation-id\n  operation     --operation-id UUID，查询持久提交回执\n  correct       --cwd；stdin JSON 明确更正 originProjectId 的错误证据/别名\n  purge         --cwd；stdin JSON 删除确认项目及修订，不删除备份/宿主聊天\n  backup        --output 未存在的绝对文件路径，在线备份成功后原子发布\n  discover      --cwd/--project-id；UTF-8 stdin JSON，action=search/recommend 全域发现\n  opportunities --cwd/--project-id；--status --roadmap --limit --cursor 查询成长机会\n  extensions    查看完整路线目录、启用范围、镜像及访问诊断\n  recover-lock  --cwd --lock-token UUID，只清理确认进程已退出的初始化锁\n\n所有项目写入需要绝对 --cwd。业务写入 JSON 必须包含 expectedRevision、expectedStoreId、expectedProjectId、operationId。\n重试保留同一 operationId 和原输入；冲突整合后使用新 ID。别名纠错另带 expectedGraphRevision。\n记忆目录优先级：VIBEMIND_HOME > 共享用户配置 > ~/.vibemind；VIBEMIND_CONFIG 可选绝对配置文件。\nNode.js 22.20+；数据使用 UTF-8；单批512 KiB，MCP输入缓冲1 MiB，业务响应2 MiB。\n`;
 
 function readInput() {
   const chunks = [], chunk = Buffer.alloc(64 * 1024);
@@ -1438,7 +1454,7 @@ export async function main(argv = process.argv.slice(2)) {
       } else fail('USAGE', `不支持的参数：${arg}`);
     }
     let input;
-    if (MUTATIONS.includes(command) || command === 'discover') {
+    if (MUTATIONS.includes(command) || command === 'discover' || EXPLORATION_INPUTS.includes(command)) {
       if (['pause', 'resume'].includes(command) && Object.keys(writeFlags).length) input = writeFlags;
       else {
         if (process.stdin.isTTY) fail('USAGE', '此命令需要 UTF-8 JSON stdin 或暂停/恢复的版本参数。');
